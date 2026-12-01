@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# phonecam — телефон как веб-камера без ограничений качества.
+# Своё Android-приложение (Camera2 -> H.264 -> USB/TCP) + ffmpeg -> v4l2loopback.
+set -uo pipefail
+
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=/dev/null
+source "$SELF_DIR/config.sh"
+
+die() { echo "Ошибка: $*" >&2; exit 1; }
+info() { echo "==> $*"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+adb_device() {
+    adb devices 2>/dev/null | awk 'NR>1 && $2=="device"{print $1; exit}'
+}
+
+ensure_device() {
+    have adb || die "не найден adb"
+    local d
+    d="$(adb_device)"
+    [ -n "$d" ] || die "телефон не найден (adb devices: нужен статус 'device'). Подключи USB и подтверди отладку."
+    echo "$d"
+}
+
+app_installed() {
+    adb shell pm list packages 2>/dev/null | tr -d '\r' | grep -x "package:$APP_PKG" >/dev/null
+}
+
+pipeline_pid() {
+    [ -f "$PIDFILE" ] && cat "$PIDFILE" 2>/dev/null || true
+}
+
+pipeline_alive() {
+    local p; p="$(pipeline_pid)"
+    [ -n "$p" ] && kill -0 "$p" 2>/dev/null
+}
+
+stop_pipeline() {
+    local p; p="$(pipeline_pid)"
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+        : >"${STOP_FILE:-/dev/null}" 2>/dev/null || true
+        kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
+        local i
+        for i in $(seq 1 20); do
+            kill -0 "$p" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
+    fi
+    rm -f "$PIDFILE" "${STOP_FILE:-}" 2>/dev/null || true
+}
+
+start_pipeline() {
+    mkdir -p "$LOG_DIR"
+    [ -f "$FFMPEG_LOG" ] || : >"$FFMPEG_LOG"
+    rm -f "${STOP_FILE:-}" 2>/dev/null || true
+    V4L2_DEVICE="$V4L2_DEVICE" TCP_PORT="$TCP_PORT" LOGFILE="$FFMPEG_LOG" \
+        COLOR_GRADE="$COLOR_GRADE" COLOR_FILE="$COLOR_FILE" STOP_FILE="${STOP_FILE:-}" \
+        setsid nohup "$SELF_DIR/ffmpeg-loop.sh" >/dev/null 2>&1 &
+    echo $! >"$PIDFILE"
+}
+
+color_mode() {
+    if [ -f "$COLOR_FILE" ]; then cat "$COLOR_FILE" 2>/dev/null; else echo "${COLOR_GRADE:-soft}"; fi
+}
+
+cmd_color() {
+    local mode="${1:-}"
+    if [ -z "$mode" ]; then
+        echo "цветокоррекция: $(color_mode)"
+        return 0
+    fi
+    case "$mode" in
+        off|none|0|soft|strong|iphone) ;;
+        *) die "неизвестный режим: $mode (off|soft|strong)" ;;
+    esac
+    mkdir -p "$LOG_DIR"
+    printf '%s\n' "$mode" >"$COLOR_FILE"
+    if pipeline_alive; then
+        stop_pipeline
+        start_pipeline
+    fi
+    info "цветокоррекция: $mode"
+}
+
+cmd_build() {
+    [ -x "$PROJECT_DIR/app/build.sh" ] || die "нет $PROJECT_DIR/app/build.sh"
+    info "сборка APK"
+    "$PROJECT_DIR/app/build.sh"
+}
+
+cmd_install() {
+    ensure_device >/dev/null
+    [ -f "$APK" ] || cmd_build
+    info "установка $APK"
+    adb install -r "$APK" || die "adb install не удался"
+    adb shell pm grant "$APP_PKG" android.permission.CAMERA 2>/dev/null || true
+    info "готово"
+}
+
+cmd_start() {
+    ensure_device >/dev/null
+    have ffmpeg || die "не найден ffmpeg"
+    [ -e "$V4L2_DEVICE" ] || die "нет устройства $V4L2_DEVICE (загрузи v4l2loopback)"
+    app_installed || die "приложение не установлено: выполни '$0 install'"
+
+    # освобождаем устройство от старого droidcam, если он ещё крутится
+    pkill droidcam-cli 2>/dev/null || true
+    stop_pipeline
+    adb forward --remove "tcp:$TCP_PORT" >/dev/null 2>&1 || true
+
+    adb shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+    adb shell svc power stayon usb >/dev/null 2>&1 || true
+    adb shell am force-stop "$APP_PKG" >/dev/null 2>&1 || true
+
+    adb forward "tcp:$TCP_PORT" "tcp:$TCP_PORT" >/dev/null || die "adb forward не удался"
+    adb shell am start -n "$ACTIVITY" --ez autostart true >/dev/null 2>&1 || die "не удалось запустить приложение"
+
+    # даём камере открыться и пойти первым keyframe'ам
+    sleep 3
+
+    start_pipeline
+    info "запущено (pid $(pipeline_pid)); лог: $FFMPEG_LOG"
+    sleep 4
+    cmd_status
+}
+
+cmd_stop() {
+    stop_pipeline
+    adb forward --remove "tcp:$TCP_PORT" >/dev/null 2>&1 || true
+    adb shell svc power stayon false >/dev/null 2>&1 || true
+    adb shell am force-stop "$APP_PKG" >/dev/null 2>&1 || true
+    info "остановлено"
+}
+
+cmd_restart() {
+    cmd_stop
+    sleep 1
+    cmd_start
+}
+
+cmd_status() {
+    echo "--- устройство ---"
+    adb devices 2>/dev/null || true
+    echo "--- adb forward ---"
+    adb forward --list 2>/dev/null | grep "tcp:$TCP_PORT" || echo "нет проброса :$TCP_PORT"
+    echo "--- приложение ---"
+    local apid
+    apid="$(adb shell pidof "$APP_PKG" 2>/dev/null | tr -d '\r')"
+    [ -n "$apid" ] && echo "работает, pid $apid" || echo "не запущено"
+    echo "--- пайплайн ffmpeg ---"
+    if pipeline_alive; then echo "работает, pid $(pipeline_pid)"; else echo "не запущен"; fi
+    echo "--- цветокоррекция ---"
+    echo "$(color_mode)"
+    echo "--- TCP :$TCP_PORT ---"
+    if have ss; then
+        if ss -Htn state established "( sport = :$TCP_PORT )" 2>/dev/null | grep -q .; then
+            echo "клиент подключён"
+        else
+            echo "нет клиента"
+        fi
+    else
+        echo "ss не найден"
+    fi
+    echo "--- $V4L2_DEVICE ---"
+    v4l2-ctl -d "$V4L2_DEVICE" --all 2>/dev/null | grep -E 'Card type|Width/Height|Pixel Format|Frames per second' || echo "недоступно"
+    echo "--- лог ffmpeg (хвост) ---"
+    [ -f "$FFMPEG_LOG" ] && tail -n 5 "$FFMPEG_LOG" || echo "нет лога"
+}
+
+cmd_setup() {
+    have systemctl || die "не найден systemctl"
+    local dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    local exe="$SELF_DIR/phonecam"
+    mkdir -p "$dir"
+    cat >"$dir/phonecam.service" <<EOF
+[Unit]
+Description=PhoneCam — телефон как веб-камера (v4l2loopback)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart="$exe" start
+ExecStop="$exe" stop
+TimeoutStartSec=90
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
+EOF
+    systemctl --user daemon-reload 2>/dev/null || true
+    info "юнит установлен: $dir/phonecam.service"
+    info "включить автозапуск: systemctl --user enable --now phonecam.service"
+}
+
+cmd_doctor() {
+    echo "=== phonecam doctor ==="
+    for t in adb ffmpeg v4l2-ctl; do
+        if have "$t"; then echo "[ok] $t: $(command -v "$t")"; else echo "[!!] $t не найден"; fi
+    done
+    local d; d="$(adb_device)"
+    if [ -n "$d" ]; then
+        echo "[ok] телефон: $d"
+        echo "     модель: $(adb shell getprop ro.product.model 2>/dev/null | tr -d '\r')"
+        echo "     Android: $(adb shell getprop ro.build.version.release 2>/dev/null | tr -d '\r') (SDK $(adb shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r'))"
+        if app_installed; then echo "[ok] приложение $APP_PKG установлено"; else echo "[!!] приложение не установлено"; fi
+    else
+        echo "[!!] телефон не найден (adb devices)"
+    fi
+    if [ -e "$V4L2_DEVICE" ]; then
+        local card; card="$(v4l2-ctl -d "$V4L2_DEVICE" --info 2>/dev/null | sed -n 's/.*Card type *: //p')"
+        echo "[ok] $V4L2_DEVICE ($card)"
+    else
+        echo "[!!] нет $V4L2_DEVICE. Загрузи модуль:"
+        echo "     sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1 card_label='Phone Camera'"
+    fi
+    [ -f "$APK" ] && echo "[ok] APK: $APK" || echo "[i] APK ещё не собран (phonecam build)"
+    echo "=== конец ==="
+}
+
+usage() {
+    cat <<EOF
+phonecam — телефон как веб-камера (Camera2 -> H.264 -> v4l2loopback)
+
+Использование: $0 <команда>
+
+  build      собрать APK (app/build.sh)
+  install    собрать при необходимости и установить на телефон
+  start      запустить приложение и пайплайн ffmpeg -> $V4L2_DEVICE
+  stop       остановить пайплайн и приложение
+  restart    перезапустить
+  status     показать состояние
+  color      цветокоррекция: off | soft | strong (без аргумента — показать)
+  setup      установить systemd-юнит с текущим путём проекта
+  doctor     диагностика окружения
+  log        следить за логом ffmpeg
+
+Настройки в desktop/config.sh (или через переменные окружения).
+EOF
+}
+
+case "${1:-}" in
+    build) cmd_build ;;
+    install) cmd_install ;;
+    start) cmd_start ;;
+    stop) cmd_stop ;;
+    restart) cmd_restart ;;
+    status) cmd_status ;;
+    color) shift; cmd_color "${1:-}" ;;
+    setup) cmd_setup ;;
+    doctor) cmd_doctor ;;
+    log) mkdir -p "$LOG_DIR"; tail -n 50 -f "$FFMPEG_LOG" ;;
+    ""|-h|--help|help) usage ;;
+    *) usage; exit 1 ;;
+esac

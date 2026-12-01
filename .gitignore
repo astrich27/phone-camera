@@ -1,0 +1,5 @@
+.toolchain/
+app/build/
+app/debug.keystore
+*.apk
+*.log

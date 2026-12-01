@@ -1,0 +1,17 @@
+[Unit]
+Description=PhoneCam — телефон как веб-камера (v4l2loopback)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+# Пример для клона в ~/phone-camera. Если проект лежит в другом месте,
+# выполните ./desktop/phonecam setup — юнит создастся с правильным путём.
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%h/phone-camera/desktop/phonecam start
+ExecStop=%h/phone-camera/desktop/phonecam stop
+TimeoutStartSec=90
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
