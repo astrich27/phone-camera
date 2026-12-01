@@ -57,6 +57,7 @@ note_ffmpeg_output() {
             *"Connection refused"*|*"Connection reset"*|*"Immediate exit"*) continue ;;
             *"Error opening input file tcp"*) continue ;;
             *"Non-monotonic DTS"*) continue ;;
+            *"deprecated pixel format"*) continue ;;
         esac
         if [ "$line" = "$last_note" ]; then continue; fi
         last_note="$line"
@@ -76,7 +77,7 @@ while :; do
     OUT="$(mktemp "${TMPDIR:-/tmp}/phonecam-ffmpeg.XXXXXX")"
     ffmpeg -hide_banner -loglevel warning -nostdin \
         -fflags nobuffer -flags low_delay -avioflags direct -max_delay 0 \
-        -probesize 300000 -analyzeduration 300000 -err_detect ignore_err \
+        -probesize 1000000 -analyzeduration 1000000 -err_detect ignore_err \
         -f h264 -i "tcp://127.0.0.1:${TCP_PORT}" \
         "${VF_ARGS[@]}" \
         -fps_mode passthrough -pix_fmt yuv420p -vcodec rawvideo \
